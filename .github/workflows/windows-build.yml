@@ -1,4 +1,4 @@
-name: Windows Build
+name: Build and test
 
 on:
   push:
@@ -11,70 +11,95 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: windows-2022
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure portable core
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Address and undefined behavior sanitizers
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc src/snapshot.cpp tests/snapshot_tests.cpp -o /tmp/gld-sanitized
+          /tmp/gld-sanitized
+
+  windows:
+    name: Windows x64 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -A x64
+        run: cmake -S . -B build -A x64 -G "Visual Studio 17 2022"
       - name: Build
-        run: cmake --build build --config Release
+        run: cmake --build build --config Release --parallel
       - name: Unit tests
         run: ctest --test-dir build -C Release --output-on-failure
-      - name: CLI smoke test
+      - name: CLI and real process lifecycle test
+        shell: pwsh
+        run: ./tests/cli_smoke.ps1 -Exe ./build/Release/GameLaunchDiff.exe -Fixture ./build/Release/gld_test_process.exe
+      - name: Standard-user capture on disposable runner
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: ./tests/standard_user_smoke.ps1 -Exe ./build/Release/GameLaunchDiff.exe
+      - name: Package x64 release
+        if: matrix.os == 'windows-2022'
         shell: pwsh
         run: |
-          $exe = ".\build\Release\GameLaunchDiff.exe"
-          & $exe --help
-          if ($LASTEXITCODE -ne 0) { throw "Help failed" }
-          & $exe capture before.json
-          if ($LASTEXITCODE -ne 0) { throw "Capture failed" }
-          & $exe capture after.json
-          if ($LASTEXITCODE -ne 0) { throw "Second capture failed" }
-          $snapshot = Get-Content before.json -Raw | ConvertFrom-Json
-          if ($snapshot.schema_version -ne 2 -or -not $snapshot.processes_complete -or $snapshot.processes.Count -eq 0) { throw "Process snapshot failed" }
-          $result = & $exe diff before.json after.json --json
-          if ($LASTEXITCODE -ne 0) { throw "Diff failed" }
-          $parsed = $result | ConvertFrom-Json
-          if (-not $parsed.processes.comparable) { throw "Process comparison unavailable" }
-          & $exe diff before.json after.json
-          if ($LASTEXITCODE -ne 0) { throw "Text report failed" }
-          Set-Content malformed.json '{"schema_version":2,'
-          & $exe diff malformed.json after.json
-          if ($LASTEXITCODE -ne 2) { throw "Invalid snapshot was not rejected" }
-          $global:LASTEXITCODE = 0
-      - name: Package
-        shell: pwsh
-        run: |
+          $version = & ./build/Release/GameLaunchDiff.exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version" }
+          $cmake = Get-Content CMakeLists.txt -Raw
+          if ($cmake -notmatch ("project\(GameLaunchDiff VERSION " + [regex]::Escape($version) + "\s")) { throw "Version mismatch" }
           New-Item -ItemType Directory -Force package
-          Copy-Item build/Release/GameLaunchDiff.exe, LICENSE, README.md package/
+          Copy-Item build/Release/GameLaunchDiff.exe, LICENSE, README.md, CHANGELOG.md package/
           Compress-Archive -Path package/* -DestinationPath GameLaunchDiff-windows-x64.zip
           $hash = (Get-FileHash GameLaunchDiff-windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  GameLaunchDiff-windows-x64.zip" | Set-Content SHA256SUMS.txt -Encoding ascii
+          $version | Set-Content VERSION.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-2022'
         with:
           name: GameLaunchDiff-windows-x64
           path: |
             GameLaunchDiff-windows-x64.zip
             SHA256SUMS.txt
+            VERSION.txt
+
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [core, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    concurrency: initial-release
+    concurrency: stable-release
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: GameLaunchDiff-windows-x64
-      - name: Publish initial preview if absent
+      - name: Publish verified stable release if version is new
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          if gh release view v0.1.0 >/dev/null 2>&1; then
-            echo "v0.1.0 already exists"
-          else
-            gh release create v0.1.0 GameLaunchDiff-windows-x64.zip SHA256SUMS.txt --target "$GITHUB_SHA" --title "GameLaunchDiff v0.1.0" --notes "Initial preview: process, service and loaded-driver snapshot comparison. Built and smoke-tested on Windows CI. See README for permissions and limitations." --prerelease
+          set -euo pipefail
+          version="$(tr -d '\r\n' < VERSION.txt)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tr -d '\r' < SHA256SUMS.txt | sha256sum -c -
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag already published; no assets modified."
+            exit 0
           fi
+          head_sha="$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "Main moved; a newer run will publish."
+            exit 0
+          fi
+          gh release create "$tag" GameLaunchDiff-windows-x64.zip SHA256SUMS.txt --target "$GITHUB_SHA" --title "GameLaunchDiff $tag" --latest --generate-notes --notes "Portable Windows x64 build. Passed Linux core tests and Windows Server 2022/2025 build, unit and real process lifecycle tests. See CHANGELOG.md and README.md for functionality and limitations."
