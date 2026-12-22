@@ -1,8 +1,13 @@
 /build/
 /out/
 /.vs/
-/CMakeUserPresets.json
+/.vscode/
+/snapshots/
+/gld_tests
 *.user
+*.suo
 *.pdb
 *.ilk
-/snapshots/
+*.obj
+*.exe
+CMakeUserPresets.json

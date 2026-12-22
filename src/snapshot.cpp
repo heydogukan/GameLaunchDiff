@@ -1,0 +1,284 @@
+#include "snapshot.hpp"
+#include <algorithm>
+#include <charconv>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <variant>
+
+namespace gld {
+namespace {
+struct Json {
+    using Array = std::vector<Json>;
+    using Object = std::map<std::string, Json>;
+    std::variant<std::nullptr_t, bool, std::uint64_t, std::string, Array, Object> value;
+    template<class T> const T& get() const {
+        auto* p = std::get_if<T>(&value);
+        if (!p) throw std::runtime_error("Unexpected JSON value type");
+        return *p;
+    }
+    const Json& at(const std::string& key) const {
+        const auto& o = get<Object>();
+        auto it = o.find(key);
+        if (it == o.end()) throw std::runtime_error("Missing JSON field: " + key);
+        return it->second;
+    }
+};
+class Parser {
+    const std::string& s;
+    std::size_t pos = 0;
+    [[noreturn]] void fail() const {
+        throw std::runtime_error("Invalid snapshot JSON at byte " + std::to_string(pos));
+    }
+    void ws() {
+        while (pos < s.size() && (s[pos]==' ' || s[pos]=='\n' || s[pos]=='\r' || s[pos]=='\t')) ++pos;
+    }
+    bool take(char c) { ws(); if (pos < s.size() && s[pos]==c) { ++pos; return true; } return false; }
+    void expect(char c) { if (!take(c)) fail(); }
+    unsigned hex4() {
+        unsigned v=0;
+        for(int i=0;i<4;++i) {
+            if(pos==s.size()) fail();
+            char c=s[pos++];
+            if(c>='0' && c<='9') v=v*16+unsigned(c-'0');
+            else if(c>='a' && c<='f') v=v*16+unsigned(c-'a'+10);
+            else if(c>='A' && c<='F') v=v*16+unsigned(c-'A'+10);
+            else fail();
+        }
+        return v;
+    }
+    static void append_utf8(std::string& out, unsigned c) {
+        if(c<=0x7f) out+=char(c);
+        else if(c<=0x7ff) { out+=char(0xc0|(c>>6)); out+=char(0x80|(c&63)); }
+        else if(c<=0xffff) { out+=char(0xe0|(c>>12)); out+=char(0x80|((c>>6)&63)); out+=char(0x80|(c&63)); }
+        else { out+=char(0xf0|(c>>18)); out+=char(0x80|((c>>12)&63)); out+=char(0x80|((c>>6)&63)); out+=char(0x80|(c&63)); }
+    }
+    std::string string() {
+        expect('"');
+        std::string out;
+        while(pos<s.size()) {
+            unsigned char c=static_cast<unsigned char>(s[pos++]);
+            if(c=='"') return out;
+            if(c<32) fail();
+            if(c!='\\') { out+=char(c); continue; }
+            if(pos==s.size()) fail();
+            switch(s[pos++]) {
+                case '"': out+='"'; break;
+                case '\\': out+='\\'; break;
+                case '/': out+='/'; break;
+                case 'b': out+='\b'; break;
+                case 'f': out+='\f'; break;
+                case 'n': out+='\n'; break;
+                case 'r': out+='\r'; break;
+                case 't': out+='\t'; break;
+                case 'u': {
+                    unsigned cp=hex4();
+                    if(cp>=0xd800 && cp<=0xdbff) {
+                        if(s.compare(pos,2,"\\u")!=0) fail();
+                        pos+=2; unsigned low=hex4();
+                        if(low<0xdc00 || low>0xdfff) fail();
+                        cp=0x10000+((cp-0xd800)<<10)+(low-0xdc00);
+                    } else if(cp>=0xdc00 && cp<=0xdfff) fail();
+                    append_utf8(out,cp); break;
+                }
+                default: fail();
+            }
+        }
+        fail();
+    }
+    Json value(unsigned depth) {
+        if(depth>32) fail();
+        ws(); if(pos==s.size()) fail();
+        if(s[pos]=='"') return Json{string()};
+        if(take('{')) {
+            Json::Object o;
+            if(!take('}')) {
+                do { auto k=string(); expect(':'); if(!o.emplace(k,value(depth+1)).second) fail(); } while(take(','));
+                expect('}');
+            }
+            return Json{std::move(o)};
+        }
+        if(take('[')) {
+            Json::Array a;
+            if(!take(']')) {
+                do { a.push_back(value(depth+1)); } while(take(','));
+                expect(']');
+            }
+            return Json{std::move(a)};
+        }
+        if(s.compare(pos,4,"true")==0) { pos+=4; return Json{true}; }
+        if(s.compare(pos,5,"false")==0) { pos+=5; return Json{false}; }
+        if(s.compare(pos,4,"null")==0) { pos+=4; return Json{nullptr}; }
+        const auto start=pos;
+        while(pos<s.size() && s[pos]>='0' && s[pos]<='9') ++pos;
+        if(start==pos || (pos-start>1 && s[start]=='0')) fail();
+        std::uint64_t n{};
+        auto result=std::from_chars(s.data()+start,s.data()+pos,n);
+        if(result.ec!=std::errc{}) fail();
+        return Json{n};
+    }
+public:
+    explicit Parser(const std::string& data):s(data) {}
+    Json parse() { auto j=value(0); ws(); if(pos!=s.size()) fail(); return j; }
+};
+std::string quote(const std::string& s) {
+    std::string out="\"";
+    constexpr char hex[]="0123456789abcdef";
+    for(unsigned char c:s) {
+        if(c=='"' || c=='\\') { out+='\\'; out+=char(c); }
+        else if(c<32) { out+="\\u00"; out+=hex[c>>4]; out+=hex[c&15]; }
+        else out+=char(c);
+    }
+    return out+'"';
+}
+template<class T, class F>
+std::string array(const std::vector<T>& items, F render) {
+    std::string out="[";
+    for (const auto& item:items) { if(out.size()>1) out+=","; out+=render(item); }
+    return out+"]";
+}
+std::string strings(const std::vector<std::string>& a) { return array(a,quote); }
+const char* boolean(bool b) { return b?"true":"false"; }
+std::uint32_t u32(const Json& j) {
+    auto n=j.get<std::uint64_t>();
+    if(n>std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("Integer out of range");
+    return static_cast<std::uint32_t>(n);
+}
+std::string lower_ascii(std::string s) {
+    for(char& c:s) if(c>='A' && c<='Z') c=char(c-'A'+'a');
+    return s;
+}
+std::string process_label(const Process& p) { return p.name+" (PID "+std::to_string(p.pid)+")"; }
+std::string state(std::uint32_t s) {
+    switch(s) {
+        case 1: return "stopped"; case 2: return "start pending"; case 3: return "stop pending";
+        case 4: return "running"; case 5: return "continue pending"; case 6: return "pause pending";
+        case 7: return "paused"; default: return "unknown ("+std::to_string(s)+")";
+    }
+}
+template<class T, class K>
+auto index(const std::vector<T>& v,K key) {
+    std::map<decltype(key(v.front())), const T*> m;
+    for(const auto& x:v) if(!m.emplace(key(x),&x).second) throw std::runtime_error("Duplicate snapshot identity");
+    return m;
+}
+}
+
+void write_snapshot(const std::filesystem::path& path,const Snapshot& s) {
+    std::ofstream f(path,std::ios::binary|std::ios::trunc);
+    if(!f) throw std::runtime_error("Cannot open snapshot for writing");
+    f<<"{\n\"schema_version\":2,\n\"tool\":\"GameLaunchDiff\",\n\"captured_at\":"<<quote(s.captured_at)
+     <<",\n\"processes_complete\":"<<boolean(s.processes_complete)
+     <<",\n\"services_complete\":"<<boolean(s.services_complete)
+     <<",\n\"drivers_complete\":"<<boolean(s.drivers_complete)
+     <<",\n\"warnings\":"<<strings(s.warnings)
+     <<",\n\"processes\":"<<array(s.processes,[](const Process& p) {
+         return "{\"pid\":"+std::to_string(p.pid)+",\"parent_pid\":"+std::to_string(p.parent)+",\"name\":"+quote(p.name)+
+                ",\"created\":"+(p.created?quote(std::to_string(*p.created)):"null")+"}";
+     })<<",\n\"services\":"<<array(s.services,[](const Service& v) {
+         return "{\"name\":"+quote(v.name)+",\"state\":"+std::to_string(v.state)+",\"type\":"+std::to_string(v.type)+"}";
+     })<<",\n\"drivers\":"<<strings(s.drivers)<<"\n}\n";
+    f.close(); if(!f) throw std::runtime_error("Failed to write snapshot");
+}
+
+Snapshot read_snapshot(const std::filesystem::path& path) {
+    std::ifstream f(path,std::ios::binary);
+    if(!f) throw std::runtime_error("Cannot open snapshot");
+    f.seekg(0,std::ios::end);
+    const auto n=f.tellg();
+    if(n<0 || n>32*1024*1024) throw std::runtime_error("Invalid snapshot size (limit 32 MiB)");
+    f.seekg(0);
+    std::string input(static_cast<std::size_t>(n),'\0');
+    if(!f.read(input.data(),static_cast<std::streamsize>(input.size()))) throw std::runtime_error("Cannot read snapshot");
+    auto root=Parser(input).parse();
+    if(root.at("schema_version").get<std::uint64_t>()!=2 || root.at("tool").get<std::string>()!="GameLaunchDiff")
+        throw std::runtime_error("Unsupported snapshot schema; expected GameLaunchDiff v2");
+    Snapshot s;
+    s.captured_at=root.at("captured_at").get<std::string>();
+    s.processes_complete=root.at("processes_complete").get<bool>();
+    s.services_complete=root.at("services_complete").get<bool>();
+    s.drivers_complete=root.at("drivers_complete").get<bool>();
+    for(const auto& x:root.at("warnings").get<Json::Array>()) s.warnings.push_back(x.get<std::string>());
+    for(const auto& x:root.at("processes").get<Json::Array>()) {
+        Process p{u32(x.at("pid")),u32(x.at("parent_pid")),x.at("name").get<std::string>(),std::nullopt};
+        const auto& created=x.at("created");
+        if(!std::holds_alternative<std::nullptr_t>(created.value)) {
+            const auto& str=created.get<std::string>(); std::uint64_t value{};
+            auto r=std::from_chars(str.data(),str.data()+str.size(),value);
+            if(r.ec!=std::errc{} || r.ptr!=str.data()+str.size()) throw std::runtime_error("Invalid creation time");
+            p.created=value;
+        }
+        s.processes.push_back(std::move(p));
+    }
+    for(const auto& x:root.at("services").get<Json::Array>()) s.services.push_back({x.at("name").get<std::string>(),u32(x.at("state")),u32(x.at("type"))});
+    for(const auto& x:root.at("drivers").get<Json::Array>()) s.drivers.push_back(x.get<std::string>());
+    index(s.processes,[](const Process& p){return p.pid;});
+    index(s.services,[](const Service& v){return lower_ascii(v.name);});
+    index(s.drivers,lower_ascii);
+    return s;
+}
+
+Diff compare(const Snapshot& a,const Snapshot& b) {
+    Diff d;
+    d.processes.comparable=a.processes_complete&&b.processes_complete;
+    d.services.comparable=a.services_complete&&b.services_complete;
+    d.drivers.comparable=a.drivers_complete&&b.drivers_complete;
+    if(d.processes.comparable) {
+        const auto am=index(a.processes,[](const Process& p){return p.pid;});
+        const auto bm=index(b.processes,[](const Process& p){return p.pid;});
+        for(const auto& [pid,p]:am) {
+            auto it=bm.find(pid);
+            if(it==bm.end()) { d.processes.removed.push_back(process_label(*p)); continue; }
+            const auto& q=*it->second;
+            bool reuse=lower_ascii(p->name)!=lower_ascii(q.name) || p->parent!=q.parent ||
+                (p->created && q.created && p->created!=q.created);
+            if(reuse) {
+                d.processes.removed.push_back(process_label(*p));
+                d.processes.added.push_back(process_label(q));
+            } else if(!p->created || !q.created) ++d.uncertain_processes;
+        }
+        for(const auto& [pid,p]:bm) if(!am.contains(pid)) d.processes.added.push_back(process_label(*p));
+    }
+    if(d.services.comparable) {
+        const auto am=index(a.services,[](const Service& v){return lower_ascii(v.name);});
+        const auto bm=index(b.services,[](const Service& v){return lower_ascii(v.name);});
+        for(const auto& [k,v]:am) {
+            auto it=bm.find(k);
+            if(it==bm.end()) d.services.removed.push_back(v->name);
+            else if(v->state!=it->second->state || v->type!=it->second->type)
+                d.services.changed.push_back(v->name+": "+state(v->state)+" -> "+state(it->second->state)+
+                    " (type "+std::to_string(v->type)+" -> "+std::to_string(it->second->type)+")");
+        }
+        for(const auto& [k,v]:bm) if(!am.contains(k)) d.services.added.push_back(v->name);
+    }
+    if(d.drivers.comparable) {
+        const auto am=index(a.drivers,lower_ascii), bm=index(b.drivers,lower_ascii);
+        for(const auto& [k,v]:am) if(!bm.contains(k)) d.drivers.removed.push_back(*v);
+        for(const auto& [k,v]:bm) if(!am.contains(k)) d.drivers.added.push_back(*v);
+    }
+    return d;
+}
+std::string report(const Diff& d,bool json) {
+    auto obj=[](const Changes& c) {
+        return std::string("{\"comparable\":")+boolean(c.comparable)+",\"added\":"+strings(c.added)+
+               ",\"removed\":"+strings(c.removed)+",\"changed\":"+strings(c.changed)+"}";
+    };
+    if(json) return "{\"processes\":"+obj(d.processes)+",\"services\":"+obj(d.services)+",\"drivers\":"+obj(d.drivers)+
+        ",\"uncertain_processes\":"+std::to_string(d.uncertain_processes)+"}\n";
+    std::ostringstream o;
+    o<<"GameLaunchDiff - snapshot comparison\n";
+    auto section=[&](const char* name,const Changes& c) {
+        o<<"\n"<<name<<": ";
+        if(!c.comparable) { o<<"unavailable (incomplete capture)\n"; return; }
+        o<<c.added.size()<<" added, "<<c.removed.size()<<" removed, "<<c.changed.size()<<" changed\n";
+        for(const auto& s:c.added) o<<"  + "<<s<<"\n";
+        for(const auto& s:c.removed) o<<"  - "<<s<<"\n";
+        for(const auto& s:c.changed) o<<"  ~ "<<s<<"\n";
+    };
+    section("Processes",d.processes); section("Services",d.services); section("Loaded drivers",d.drivers);
+    if(d.uncertain_processes) o<<"\n"<<d.uncertain_processes<<" matched process(es) have an unverified creation time.\n";
+    o<<"\nChanges alone are not evidence of cheating.\n";
+    return o.str();
+}
+}

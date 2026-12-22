@@ -1,0 +1,80 @@
+name: Windows Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -A x64
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: CLI smoke test
+        shell: pwsh
+        run: |
+          $exe = ".\build\Release\GameLaunchDiff.exe"
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "Help failed" }
+          & $exe capture before.json
+          if ($LASTEXITCODE -ne 0) { throw "Capture failed" }
+          & $exe capture after.json
+          if ($LASTEXITCODE -ne 0) { throw "Second capture failed" }
+          $snapshot = Get-Content before.json -Raw | ConvertFrom-Json
+          if ($snapshot.schema_version -ne 2 -or -not $snapshot.processes_complete -or $snapshot.processes.Count -eq 0) { throw "Process snapshot failed" }
+          $result = & $exe diff before.json after.json --json
+          if ($LASTEXITCODE -ne 0) { throw "Diff failed" }
+          $parsed = $result | ConvertFrom-Json
+          if (-not $parsed.processes.comparable) { throw "Process comparison unavailable" }
+          & $exe diff before.json after.json
+          if ($LASTEXITCODE -ne 0) { throw "Text report failed" }
+          Set-Content malformed.json '{"schema_version":2,'
+          & $exe diff malformed.json after.json
+          if ($LASTEXITCODE -ne 2) { throw "Invalid snapshot was not rejected" }
+          $global:LASTEXITCODE = 0
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package
+          Copy-Item build/Release/GameLaunchDiff.exe, LICENSE, README.md package/
+          Compress-Archive -Path package/* -DestinationPath GameLaunchDiff-windows-x64.zip
+          $hash = (Get-FileHash GameLaunchDiff-windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  GameLaunchDiff-windows-x64.zip" | Set-Content SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameLaunchDiff-windows-x64
+          path: |
+            GameLaunchDiff-windows-x64.zip
+            SHA256SUMS.txt
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: initial-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: GameLaunchDiff-windows-x64
+      - name: Publish initial preview if absent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view v0.1.0 >/dev/null 2>&1; then
+            echo "v0.1.0 already exists"
+          else
+            gh release create v0.1.0 GameLaunchDiff-windows-x64.zip SHA256SUMS.txt --target "$GITHUB_SHA" --title "GameLaunchDiff v0.1.0" --notes "Initial preview: process, service and loaded-driver snapshot comparison. Built and smoke-tested on Windows CI. See README for permissions and limitations." --prerelease
+          fi
