@@ -84,7 +84,7 @@ Example of an added process record (illustrative):
 
 ## Build from source
 
-Target: Windows 10/11 x64. Prerequisites: Visual Studio 2022 C++ desktop tools and CMake 3.20+.
+Target: Windows 10/11 x64. Prerequisites: Visual Studio 2022 or newer C++ desktop tools and CMake 3.20+.
 
 ```powershell
 cmake -S . -B build -A x64
