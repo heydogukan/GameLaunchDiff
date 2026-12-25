@@ -326,7 +326,7 @@ Diff compare(const Snapshot& a,const Snapshot& b) {
     return d;
 }
 std::string display_text(const std::string& s) {
-    // External snapshots are untrusted; don't let control characters alter the terminal.
+    // External snapshots are untrusted; don't let control or bidi formatting characters alter the terminal.
     constexpr char hex[]="0123456789abcdef";
     std::string out;
     for(std::size_t i=0;i<s.size();++i) {
@@ -336,7 +336,26 @@ std::string display_text(const std::string& s) {
                 static_cast<unsigned char>(s[i+1])<=0x9f) {
             const auto next=static_cast<unsigned char>(s[++i]);
             out+="\\u00"; out+=hex[next>>4]; out+=hex[next&15];
-        } else out+=char(c);
+        } else {
+            unsigned codepoint=0;
+            std::size_t bytes=0;
+            if(c==0xd8 && i+1<s.size() && static_cast<unsigned char>(s[i+1])==0x9c) {
+                codepoint=0x061c; bytes=2; // Arabic letter mark
+            } else if(c==0xe2 && i+2<s.size()) {
+                const auto second=static_cast<unsigned char>(s[i+1]);
+                const auto third=static_cast<unsigned char>(s[i+2]);
+                if(second==0x80 && (third==0x8e || third==0x8f || (third>=0xaa && third<=0xae))) {
+                    codepoint=0x2000+(third&0x3f); bytes=3;
+                } else if(second==0x81 && third>=0xa6 && third<=0xa9) {
+                    codepoint=0x2040+(third&0x3f); bytes=3;
+                }
+            }
+            if(bytes) {
+                out+="\\u";
+                for(int shift=12;shift>=0;shift-=4) out+=hex[(codepoint>>shift)&15];
+                i+=bytes-1;
+            } else out+=char(c);
+        }
     }
     return out;
 }

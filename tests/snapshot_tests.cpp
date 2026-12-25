@@ -85,6 +85,14 @@ int main() {
         auto same=compare(a,a);
         check(same.processes.added.empty() && same.services.changed.empty() && same.drivers.removed.empty(),"identical snapshots");
         check(display_text("bad\x1b[31m\n")=="bad\\x1b[31m\\x0a","escape terminal control characters");
+        const std::string bidi="game.exe \xd8\x9c \xe2\x80\x8e \xe2\x80\x8f \xe2\x80\xaa \xe2\x80\xae \xe2\x81\xa6 \xe2\x81\xa9";
+        check(display_text(bidi)=="game.exe \\u061c \\u200e \\u200f \\u202a \\u202e \\u2066 \\u2069",
+              "escape Unicode bidi formatting characters");
+        check(display_text("Turkish: \xc4\xb1")=="Turkish: \xc4\xb1","preserve ordinary Unicode text");
+        Diff unsafe;
+        unsafe.processes.added={bidi};
+        check(report(unsafe,false).find("\\u202e")!=std::string::npos,"escape bidi characters in text reports");
+        check(report(unsafe,true).find(bidi)!=std::string::npos,"preserve original names in JSON reports");
         // Atomic replacement, including an unsuccessful replacement of a valid snapshot.
         write_snapshot(path,b);
         check(read_snapshot(path).captured_at==b.captured_at,"existing file replacement");
