@@ -105,6 +105,31 @@ ctest --test-dir build --output-on-failure
 
 The release workflow builds and runs automated tests on Windows Server 2022 and 2025 GitHub-hosted runners, including a real benign process launch/exit fixture, and validates the portable core on Linux. This is not a claim of verification against every Windows desktop build or commercial game.
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development, testing, issue-reporting and pull-request guidelines.
+
+## Diagnosing partial captures
+
+If `capture --strict` or `diff --strict` exits with code 3, the JSON file or report
+was still produced. Check the capture's `warnings` and `*_complete` flags or the
+comparison report's category `comparable` and `reason` fields before interpreting
+any missing changes:
+
+```powershell
+$snapshot = Get-Content .\before.json -Raw | ConvertFrom-Json
+$snapshot.warnings
+$snapshot | Select-Object processes_complete, services_complete, drivers_complete, elevated
+
+.\GameLaunchDiff.exe diff before.json after.json --json |
+    ConvertFrom-Json |
+    Select-Object -ExpandProperty drivers |
+    Select-Object comparable, reason
+```
+
+If a driver inventory is unavailable, rerun captures under the **same** account
+and elevation and consult the driver-API limitation below. The tool deliberately
+does not enable debug privileges. If a problem persists, share only a minimal,
+synthetic reproduction as described in [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Permissions, accuracy and limitations
 
 - Read-only Windows APIs: no injection, memory scanning, service/driver modification, driver installation, or anti-cheat bypass.
